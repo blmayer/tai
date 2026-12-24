@@ -25,7 +25,7 @@ find_share() {
 	xh=$HOME/.local/share
 	[ -n "${XDG_DATA_HOME:-}" ] && xh=$XDG_DATA_HOME
 	d=$xh/tai
-	if [ -f "$d/jq/fs.jq" ] && [ -f "$d/prompts/guide.txt" ]; then
+	if [ -f "$d/prompts/guide.txt" ]; then
 		printf '%s' "$d"
 		return 0
 	fi
@@ -38,13 +38,100 @@ find_share() {
 		esac
 		[ -n "$one" ] || continue
 		d=$one/tai
-		if [ -f "$d/jq/fs.jq" ] && [ -f "$d/prompts/guide.txt" ]; then
+		if [ -f "$d/prompts/guide.txt" ]; then
 			printf '%s' "$d"
 			return 0
 		fi
 	done
 	return 1
 }
+
+# Print a file, or a line range, with line numbers.
+fs_read() (
+	export LC_ALL=C
+	n=$(grep -ac '' "$1")
+	bad="Error: Invalid range $2"
+	case $2 in *[!0-9:\$-]*) printf '%s\n' "$bad"; exit 1 ;; esac
+	if [ -z "$2" ]; then
+		[ "$n" -gt 0 ] || { printf '1: \n'; exit 0; }
+		a=1 b=$n
+	elif printf '%s\n' "$2" | grep -Eq '^([0-9]+|[$]|-?[0-9]+:[$]|[0-9]+:[0-9]+)$'; then
+		a=${2%%:*} b=${2##*:}
+		[ "$a" = '$' ] && a=$n
+		[ "$b" = '$' ] && b=$n
+		case $a in -*) a=$((n - ${a#-} + 1)) ;; esac
+		[ "$2" = 0 ] && a=1 b=1
+	else
+		printf '%s\n' "$bad"
+		exit 1
+	fi
+	[ "$b" -gt "$n" ] && b=$n
+	if [ "$a" -lt 1 ] || [ "$a" -gt "$b" ]; then
+		printf '%s\n' "$bad"
+		exit 1
+	fi
+	grep -an '' "$1" | sed -n "${a},${b}s/:/: /p"
+)
+
+# Collapse whitespace, so lines compare by their words.
+fs_norm() {
+	sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' "$1"
+}
+
+# fs_edit file old new multi. Replaces old, which must match once, or each
+# match if multi is true. Lines match after whitespace is collapsed. An empty old
+# inserts at the start. On failure prints the error, returns 1, and leaves
+# the file as it was.
+fs_edit() (
+	export LC_ALL=C
+	d=$(mktemp -d) || { printf 'Error: cannot make a temp directory.\n'; exit 1; }
+	trap 'rm -rf "$d"' EXIT
+	printf '%s\n' "$3" > "$d/new"
+	if [ -z "$2" ]; then
+		cat "$d/new" "$1" > "$d/out"
+	else
+		printf '%s\n' "$2" > "$d/old"
+		fs_norm "$d/old" > "$d/nold"
+		fs_norm "$1" > "$d/nfile"
+		# A last line without a newline must still compare equal.
+		[ -z "$(tail -c 1 "$d/nfile")" ] || printf '\n' >> "$d/nfile"
+		count=$(grep -ac '' "$d/nold")
+		first=$(sed -n 1p "$d/nold")
+		if [ -n "$first" ]; then
+			grep -anxF -e "$first" "$d/nfile"
+		else
+			grep -an '^$' "$d/nfile"
+		fi | sed 's/:.*//' > "$d/starts"
+		: > "$d/script"
+		end=0 hits=0 at=
+		while read -r s; do
+			[ "$s" -gt "$end" ] || continue
+			e=$((s + count - 1))
+			sed -n "${s},${e}p" "$d/nfile" | cmp -s - "$d/nold" || continue
+			end=$e hits=$((hits + 1)) at="$at${at:+, }$s"
+			printf '%sr %s\n%s,%sd\n' "$s" "$d/new" "$s" "$e" >> "$d/script"
+		done < "$d/starts"
+		if [ "$end" = 0 ]; then
+			hit=0
+			while IFS= read -r line; do
+				if [ -n "$line" ]; then
+					grep -aqxF -e "$line" "$d/nfile" && hit=$((hit + 1))
+				else
+					grep -aq '^$' "$d/nfile" && hit=$((hit + 1))
+				fi
+			done < "$d/nold"
+			printf 'Error: old_text was not found. Call read on this file, then edit again. %s/%s of its lines are in the file.\n' "$hit" "$count"
+			exit 1
+		fi
+		if [ "$hits" -gt 1 ] && [ "$4" != true ]; then
+			printf 'Error: old_text matches %s places, at lines %s. Nothing was changed. Add nearby lines to old_text so it matches once, or set multi to true to replace all.\n' "$hits" "$at"
+			exit 1
+		fi
+		sed -f "$d/script" "$1" > "$d/out" || { printf 'Error: edit failed.\n'; exit 1; }
+	fi
+	# Write in place, so the file keeps its mode.
+	cat "$d/out" > "$1" || { printf 'Error: cannot write the file.\n'; exit 1; }
+)
 
 if [ "${1-}" = "-h" ] || [ "${1-}" = "--help" ]; then
 	usage
@@ -58,8 +145,8 @@ prompts=$share/prompts
 if [ "${1-}" = "--self-check" ]; then
 	tmp=$(mktemp -d)
 	printf 'alpha  beta\ngamma\n' > "$tmp/f"
-	jq -n -L "$jqdir" --rawfile src "$tmp/f" --arg old "alpha beta" --arg new "delta" --argjson multi false \
-		'include "fs"; $src | edit($old; $new; $multi)' | jq -e '.ok == true and (.text | startswith("delta"))' >/dev/null
+	fs_edit "$tmp/f" "alpha beta" "delta" false || die "self-check: edit failed"
+	[ "$(fs_read "$tmp/f" "")" = "$(printf '1: delta\n2: gamma')" ] || die "self-check: bad read"
 	rm -rf "$tmp"
 	printf 'ok\n'
 	exit 0
@@ -509,9 +596,8 @@ bad_path() {
 }
 
 is_bin() {
-	dd if="$1" bs=8192 count=1 2>/dev/null | od -An -tu1 | awk '
-		{ for (i = 1; i <= NF; i++) if ($i + 0 < 9) bad = 1 }
-		END { exit (bad ? 0 : 1) }'
+	dd if="$1" bs=8192 count=1 2>/dev/null | od -An -tu1 |
+		grep -Eq '(^|[^0-9])[0-8]([^0-9]|$)'
 }
 
 cap_out() {
@@ -536,6 +622,8 @@ show_call() {
 	done < "$1"
 }
 
+# Read a file, or a line range. Line numbers are added.
+# Range forms: 5, 1:10, 10:$, -5:$. $ is the last line.
 run_read() {
 	a=$(tool_args)
 	file=$(printf '%s' "$a" | jq -r '.file // ""')
@@ -551,8 +639,7 @@ run_read() {
 	elif is_bin "$root/$file"; then
 		printf 'Binary file detected. Use send_image for images.\n' > "$resultf"
 	else
-		jq -nr -L "$jqdir" --rawfile src "$root/$file" --arg range "$range" \
-			'include "fs"; $src | read_range($range)' > "$resultf"
+		fs_read "$root/$file" "$range" > "$resultf"
 	fi
 	show_out T
 }
@@ -587,14 +674,8 @@ run_edit() {
 	elif is_bin "$root/$file"; then
 		printf 'Binary file detected. Use send_image for images.\n' > "$resultf"
 	else
-		jq -n -L "$jqdir" --rawfile src "$root/$file" --arg old "$old" --arg new "$new" --argjson multi "$multi" \
-			'include "fs"; $src | edit($old; $new; $multi)' > "$cache/edit.json"
-		if [ "$(jq -r '.ok' "$cache/edit.json")" = true ]; then
-			jq -r '.text' "$cache/edit.json" > "$root/$file"
+		fs_edit "$root/$file" "$old" "$new" "$multi" > "$resultf" &&
 			printf 'Patched %s\n' "$file" > "$resultf"
-		else
-			jq -r '.err' "$cache/edit.json" > "$resultf"
-		fi
 	fi
 	show_out T
 }
@@ -1008,7 +1089,24 @@ do_request() {
 	stream=$(jq -r 'if .stream == true and .provider != "openai_responses" then "yes" else "no" end' "$cfgfile")
 	rm -f "$cache/stop"
 	if [ -n "${TAI_FAKE_RESPONSE:-}" ]; then
-		cp "$TAI_FAKE_RESPONSE" "$resp"
+		if [ -d "$TAI_FAKE_RESPONSE" ]; then
+			count_file="$TAI_FAKE_RESPONSE/count"
+			if [ -f "$count_file" ]; then
+				count=$(cat "$count_file")
+			else
+				count=0
+			fi
+			count=$((count + 1))
+			echo $count > "$count_file"
+			resp_file="$TAI_FAKE_RESPONSE/resp_$(printf %03d $count).json"
+			if [ ! -f "$resp_file" ]; then
+				resp_file="$TAI_FAKE_RESPONSE/resp_999.json"
+				[ ! -f "$resp_file" ] && resp_file="$TAI_FAKE_RESPONSE/resp_$(printf %03d $((count-1))).json"
+			fi
+			cp "$resp_file" "$resp"
+		else
+			cp "$TAI_FAKE_RESPONSE" "$resp"
+		fi
 		jq_op resp
 		return
 	fi

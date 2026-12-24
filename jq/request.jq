@@ -173,7 +173,7 @@ def system_text:
      (if $fr.role == "coder" then task_block($fr) else "" end),
      plan_block($fr),
      handoff_line($fr),
-     (if $fr.isolated and $fr.role != "coder" and (review_turn | not) then live($fr) else "" end),
+    (if $fr.isolated and (review_turn | not) then live($fr) else "" end),
      (if ($mcptext // "") == "" then "" else "========== MCP ==========\n" + $mcptext end)]
   | map(select(. != null and . != "")) | join("\n\n");
 

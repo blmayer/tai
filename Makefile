@@ -2,11 +2,10 @@ PREFIX ?= $(HOME)/.local
 JQ = jq
 HERE = $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 
-.PHONY: test install
+.PHONY: test e2e install
 
 test:
 	$(JQ) -e -n -L jq -f test/plan.test.jq >/dev/null
-	$(JQ) -e -n -L jq -f test/fs.test.jq >/dev/null
 	$(JQ) -e -n -L jq \
 		--arg root /proj --arg op init --arg text '' --arg mcptext '' --arg image '' \
 		--rawfile result /dev/null \
@@ -29,6 +28,10 @@ test:
 	ln -s "$$(pwd)/prompts" "$$share/tai/prompts"; \
 	XDG_DATA_HOME="$$share" ./tai --self-check
 	sh test/emit.sh
+	sh test/fs.sh
+
+e2e:
+	sh test/e2e_real.sh
 
 install:
 	mkdir -p $(PREFIX)/bin $(PREFIX)/share/tai/jq $(PREFIX)/share/tai/prompts
