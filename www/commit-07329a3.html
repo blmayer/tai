@@ -1,0 +1,657 @@
+<!DOCTYPE html>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>tai 07329a3</title>
+<meta name="color-scheme" content="light dark">
+<link rel=icon href=data:,>
+<style>pre{width:52ch;margin:2ch auto;white-space:pre-wrap}a{color:#ff00ff}</style>
+<pre>
+<a href=index.html>tai</a> / <b>commit</b>
+
+<a href=log.html>log</a> | <a href=tree.html>tree</a> | <a href=refs.html>refs</a>
+
+commit 07329a3
+parent <a href=commit-3bc1cbc.html>3bc1cbc</a> 
+author Brian Mayer &lt;bleemayer@gmail.com&gt;
+date   2026-12-24T19:53:13-03:00
+
+    Read and edit files with grep and sed.
+
+    Drop jq/fs.jq. An edit that matches several places is now an error
+    unless multi is true, and edits keep the file mode. Coder tasks also
+    get the live context block. Add tests for read, edit, and a full
+    fake-response run (make e2e).
+    
+    Co-Authored-By: Claude Opus 5.6 &lt;noreply@anthropic.com&gt;
+
+<a href=tree-07329a3.html>tree</a>
+
+<b>diff</b>
+
+diff --git a/Makefile b/Makefile
+index ad19616..3241e9f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -2,11 +2,10 @@ PREFIX ?= $(HOME)/.local
+ JQ = jq
+ HERE = $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
+ 
+-.PHONY: test install
++.PHONY: test e2e install
+ 
+ test:
+ 	$(JQ) -e -n -L jq -f test/plan.test.jq &gt;/dev/null
+-	$(JQ) -e -n -L jq -f test/fs.test.jq &gt;/dev/null
+ 	$(JQ) -e -n -L jq \
+ 		--arg root /proj --arg op init --arg text '' --arg mcptext '' --arg image '' \
+ 		--rawfile result /dev/null \
+@@ -29,6 +28,10 @@ test:
+ 	ln -s "$$(pwd)/prompts" "$$share/tai/prompts"; \
+ 	XDG_DATA_HOME="$$share" ./tai --self-check
+ 	sh test/emit.sh
++	sh test/fs.sh
++
++e2e:
++	sh test/e2e_real.sh
+ 
+ install:
+ 	mkdir -p $(PREFIX)/bin $(PREFIX)/share/tai/jq $(PREFIX)/share/tai/prompts
+diff --git a/jq/fs.jq b/jq/fs.jq
+deleted file mode 100644
+index d4181a3..0000000
+--- a/jq/fs.jq
++++ /dev/null
+@@ -1,73 +0,0 @@
+-# File edit / read helpers. Input is the file text.
+-
+-def normline:
+-  gsub("\\s+"; " ") | gsub("^\\s+|\\s+$"; "");
+-
+-def lines:
+-  if . == "" then [""] else split("\n") end;
+-
+-def numbered($from; $to):
+-  lines as $ls
+-  | [range($from; $to + 1) | "\(.)" + ": " + $ls[. - 1]]
+-  | join("\n");
+-
+-def read_range($range):
+-  lines as $ls
+-  | ($ls | length) as $n
+-  | if $range == null or $range == "" then numbered(1; $n)
+-    else
+-      (if $range == "$" then {a: (-1), b: (-1)}
+-       elif $range | test("^-\\d+:\\$$") then {a: ($range | sub(":\\$$"; "") | tonumber), b: (-1)}
+-       elif $range | test("^\\d+:\\$$") then {a: (($range | sub(":\\$$"; "") | tonumber) - 1), b: (-1)}
+-       elif $range | test("^\\d+:\\d+$") then
+-         ($range | split(":")) as $p | {a: (($p[0] | tonumber) - 1), b: (($p[1] | tonumber) - 1)}
+-       elif $range | test("^\\d+$") then
+-         ($range | tonumber) as $k | if $k == 0 then {a: 0, b: 0} else {a: ($k - 1), b: ($k - 1)} end
+-       else null end) as $r
+-      | if $r == null then "Error: Invalid range \($range)"
+-        else
+-          (if $r.a &lt; 0 then $n + $r.a else $r.a end) as $a0
+-          | (if $r.b &lt; 0 then $n + $r.b else $r.b end) as $b0
+-          | ($a0 + 1) as $a1
+-          | (if ($b0 + 1) &gt; $n then $n else $b0 + 1 end) as $b1
+-          | if $a1 &lt; 1 or $b1 &lt; 0 or $a1 &gt; $n or $a1 &gt; $b1 then "Error: Invalid range \($range)"
+-            else numbered($a1; $b1) end
+-        end
+-    end;
+-
+-def find_starts($old):
+-  lines as $buf
+-  | ($old | lines) as $oldl
+-  | ([$buf[] | normline]) as $nb
+-  | ([$oldl[] | normline]) as $no
+-  | if ($no | length) == 0 then []
+-    else
+-      [range(0; ($nb | length) - ($no | length) + 1) as $i
+-        | select(all(range(0; $no | length); . as $k | $nb[$i + $k] == $no[$k]))
+-        | $i]
+-    end;
+-
+-def splice($start; $count; $newlines):
+-  lines as $ls
+-  | ($ls[:$start] + $newlines + $ls[$start + $count:]) | join("\n");
+-
+-def edit($old; $new; $multi):
+-  . as $src
+-  | ($new | if . == null then "" else . end | lines) as $nl
+-  | if $old == null or $old == "" then
+-      {ok: true, text: ($nl + ($src | lines) | join("\n"))}
+-    else
+-      find_starts($old) as $hits
+-      | if ($hits | length) == 0 then
+-          (lines | map(normline)) as $nb
+-          | ($old | lines | map(normline)) as $no
+-          | (reduce $nb[] as $line (0;
+-              if . &gt;= ($no | length) then .
+-              elif $line == $no[.] then . + 1 else . end)) as $best
+-          | {ok: false, err: "Error: old_text was not found. Call read on this file, then edit again. Best partial match: \($best)/\($no | length) lines."}
+-        else
+-          (if $multi then $hits | reverse else [$hits[0]] end) as $starts
+-          | reduce $starts[] as $s ($src; splice($s; ($old | lines | length); $nl))
+-          | {ok: true, text: .}
+-        end
+-    end;
+diff --git a/jq/request.jq b/jq/request.jq
+index 0756393..da1cceb 100644
+--- a/jq/request.jq
++++ b/jq/request.jq
+@@ -173,7 +173,7 @@ def system_text:
+      (if $fr.role == "coder" then task_block($fr) else "" end),
+      plan_block($fr),
+      handoff_line($fr),
+-     (if $fr.isolated and $fr.role != "coder" and (review_turn | not) then live($fr) else "" end),
++    (if $fr.isolated and (review_turn | not) then live($fr) else "" end),
+      (if ($mcptext // "") == "" then "" else "========== MCP ==========\n" + $mcptext end)]
+   | map(select(. != null and . != "")) | join("\n\n");
+ 
+diff --git a/jq/tools.json b/jq/tools.json
+index ab68c2c..4f9812e 100644
+--- a/jq/tools.json
++++ b/jq/tools.json
+@@ -7,7 +7,7 @@
+   "create_task": {"type":"function","function":{"name":"create_task","description":"Add one smaller task that helps answer the user. title is a few words for the plan. The goal is that task, never the whole user task. notes carry the previous report. The top passes agent orchestrator. A nested orchestrator passes manager. A manager passes coder. Fails if a step is already pending or running. A task cannot be changed after it is created.","parameters":{"type":"object","additionalProperties":false,"required":["goal","title"],"properties":{"title":{"type":"string","description":"A few words for the plan."},"goal":{"type":"string","description":"This task only. Never the whole user task."},"notes":{"type":"string","description":"The previous report and what this step must return. The child sees only this and its goal."},"agent":{"type":"string","enum":["coder","manager","orchestrator"],"description":"Top orchestrator passes orchestrator. A phase orchestrator passes manager. A manager passes coder."},"tools":{"type":"array","items":{"type":"string","enum":["read","shell","edit","write","plan","skill","mcp","send_image"]},"description":"Evidence, the problem, and the list of changes: read and shell. The change to one known file: read, shell, and edit. The check: read and shell."}}}}},
+   "plan": {"type":"function","function":{"name":"plan","description":"action=status shows this branch. action=write and action=update are refused. Create the next step with create_task.","parameters":{"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"type":"string","enum":["write","update","status"]},"index":{"type":"string"},"goal":{"type":"string"},"notes":{"type":"string"},"agent":{"type":"string","enum":["coder","orchestrator"]},"tools":{"type":"array","items":{"type":"string"}},"tasks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["goal"],"properties":{"goal":{"type":"string"},"notes":{"type":"string"},"agent":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}}}}}}}}},
+   "notes": {"type":"function","function":{"name":"notes","description":"Refused. Notes are set in create_task and are not changed later.","parameters":{"type":"object","additionalProperties":false,"required":["action","content"],"properties":{"action":{"type":"string","enum":["write","append"]},"content":{"type":"string"}}}}},
+-  "edit": {"type":"function","function":{"name":"edit","description":"Replace old_text with new_text. Empty old_text inserts at the start. Match is per line after whitespace is collapsed. old_text must occur once unless multi is true. Do not include line numbers from read.","parameters":{"type":"object","additionalProperties":false,"required":["file","old_text","new_text"],"properties":{"file":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"multi":{"type":"boolean"}}}}},
++  "edit": {"type":"function","function":{"name":"edit","description":"Replace old_text with new_text. Empty old_text inserts at the start. Match is per line after whitespace is collapsed. old_text must occur once unless multi is true. Do not include line numbers from read.","parameters":{"type":"object","additionalProperties":false,"required":["file","old_text","new_text"],"properties":{"file":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"multi":{"type":"boolean","description":"Replace every match of old_text. Default false: more than one match is an error."}}}}},
+   "write": {"type":"function","function":{"name":"write","description":"Create a new file. Fails if it exists. Change an existing file with edit.","parameters":{"type":"object","additionalProperties":false,"required":["file","content"],"properties":{"file":{"type":"string"},"content":{"type":"string"}}}}},
+   "send_image": {"type":"function","function":{"name":"send_image","description":"Send an image so you can see it.","parameters":{"type":"object","additionalProperties":false,"required":["file"],"properties":{"file":{"type":"string"},"prompt":{"type":"string"}}}}},
+   "skill": {"type":"function","function":{"name":"skill","description":"Agent Skills from SKILL.md. action: list, status, load, unload.","parameters":{"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"type":"string","enum":["list","status","load","unload"]},"id":{"type":"string"}}}}},
+diff --git a/tai b/tai
+index fe61c29..0418175 100755
+--- a/tai
++++ b/tai
+@@ -25,7 +25,7 @@ find_share() {
+ 	xh=$HOME/.local/share
+ 	[ -n "${XDG_DATA_HOME:-}" ] &amp;&amp; xh=$XDG_DATA_HOME
+ 	d=$xh/tai
+-	if [ -f "$d/jq/fs.jq" ] &amp;&amp; [ -f "$d/prompts/guide.txt" ]; then
++	if [ -f "$d/prompts/guide.txt" ]; then
+ 		printf '%s' "$d"
+ 		return 0
+ 	fi
+@@ -38,7 +38,7 @@ find_share() {
+ 		esac
+ 		[ -n "$one" ] || continue
+ 		d=$one/tai
+-		if [ -f "$d/jq/fs.jq" ] &amp;&amp; [ -f "$d/prompts/guide.txt" ]; then
++		if [ -f "$d/prompts/guide.txt" ]; then
+ 			printf '%s' "$d"
+ 			return 0
+ 		fi
+@@ -46,6 +46,93 @@ find_share() {
+ 	return 1
+ }
+ 
++# Print a file, or a line range, with line numbers.
++fs_read() (
++	export LC_ALL=C
++	n=$(grep -ac '' "$1")
++	bad="Error: Invalid range $2"
++	case $2 in *[!0-9:\$-]*) printf '%s\n' "$bad"; exit 1 ;; esac
++	if [ -z "$2" ]; then
++		[ "$n" -gt 0 ] || { printf '1: \n'; exit 0; }
++		a=1 b=$n
++	elif printf '%s\n' "$2" | grep -Eq '^([0-9]+|[$]|-?[0-9]+:[$]|[0-9]+:[0-9]+)$'; then
++		a=${2%%:*} b=${2##*:}
++		[ "$a" = '$' ] &amp;&amp; a=$n
++		[ "$b" = '$' ] &amp;&amp; b=$n
++		case $a in -*) a=$((n - ${a#-} + 1)) ;; esac
++		[ "$2" = 0 ] &amp;&amp; a=1 b=1
++	else
++		printf '%s\n' "$bad"
++		exit 1
++	fi
++	[ "$b" -gt "$n" ] &amp;&amp; b=$n
++	if [ "$a" -lt 1 ] || [ "$a" -gt "$b" ]; then
++		printf '%s\n' "$bad"
++		exit 1
++	fi
++	grep -an '' "$1" | sed -n "${a},${b}s/:/: /p"
++)
++
++# Collapse whitespace, so lines compare by their words.
++fs_norm() {
++	sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' "$1"
++}
++
++# fs_edit file old new multi. Replaces old, which must match once, or each
++# match if multi is true. Lines match after whitespace is collapsed. An empty old
++# inserts at the start. On failure prints the error, returns 1, and leaves
++# the file as it was.
++fs_edit() (
++	export LC_ALL=C
++	d=$(mktemp -d) || { printf 'Error: cannot make a temp directory.\n'; exit 1; }
++	trap 'rm -rf "$d"' EXIT
++	printf '%s\n' "$3" &gt; "$d/new"
++	if [ -z "$2" ]; then
++		cat "$d/new" "$1" &gt; "$d/out"
++	else
++		printf '%s\n' "$2" &gt; "$d/old"
++		fs_norm "$d/old" &gt; "$d/nold"
++		fs_norm "$1" &gt; "$d/nfile"
++		# A last line without a newline must still compare equal.
++		[ -z "$(tail -c 1 "$d/nfile")" ] || printf '\n' &gt;&gt; "$d/nfile"
++		count=$(grep -ac '' "$d/nold")
++		first=$(sed -n 1p "$d/nold")
++		if [ -n "$first" ]; then
++			grep -anxF -e "$first" "$d/nfile"
++		else
++			grep -an '^$' "$d/nfile"
++		fi | sed 's/:.*//' &gt; "$d/starts"
++		: &gt; "$d/script"
++		end=0 hits=0 at=
++		while read -r s; do
++			[ "$s" -gt "$end" ] || continue
++			e=$((s + count - 1))
++			sed -n "${s},${e}p" "$d/nfile" | cmp -s - "$d/nold" || continue
++			end=$e hits=$((hits + 1)) at="$at${at:+, }$s"
++			printf '%sr %s\n%s,%sd\n' "$s" "$d/new" "$s" "$e" &gt;&gt; "$d/script"
++		done &lt; "$d/starts"
++		if [ "$end" = 0 ]; then
++			hit=0
++			while IFS= read -r line; do
++				if [ -n "$line" ]; then
++					grep -aqxF -e "$line" "$d/nfile" &amp;&amp; hit=$((hit + 1))
++				else
++					grep -aq '^$' "$d/nfile" &amp;&amp; hit=$((hit + 1))
++				fi
++			done &lt; "$d/nold"
++			printf 'Error: old_text was not found. Call read on this file, then edit again. %s/%s of its lines are in the file.\n' "$hit" "$count"
++			exit 1
++		fi
++		if [ "$hits" -gt 1 ] &amp;&amp; [ "$4" != true ]; then
++			printf 'Error: old_text matches %s places, at lines %s. Nothing was changed. Add nearby lines to old_text so it matches once, or set multi to true to replace all.\n' "$hits" "$at"
++			exit 1
++		fi
++		sed -f "$d/script" "$1" &gt; "$d/out" || { printf 'Error: edit failed.\n'; exit 1; }
++	fi
++	# Write in place, so the file keeps its mode.
++	cat "$d/out" &gt; "$1" || { printf 'Error: cannot write the file.\n'; exit 1; }
++)
++
+ if [ "${1-}" = "-h" ] || [ "${1-}" = "--help" ]; then
+ 	usage
+ 	exit 0
+@@ -58,8 +145,8 @@ prompts=$share/prompts
+ if [ "${1-}" = "--self-check" ]; then
+ 	tmp=$(mktemp -d)
+ 	printf 'alpha  beta\ngamma\n' &gt; "$tmp/f"
+-	jq -n -L "$jqdir" --rawfile src "$tmp/f" --arg old "alpha beta" --arg new "delta" --argjson multi false \
+-		'include "fs"; $src | edit($old; $new; $multi)' | jq -e '.ok == true and (.text | startswith("delta"))' &gt;/dev/null
++	fs_edit "$tmp/f" "alpha beta" "delta" false || die "self-check: edit failed"
++	[ "$(fs_read "$tmp/f" "")" = "$(printf '1: delta\n2: gamma')" ] || die "self-check: bad read"
+ 	rm -rf "$tmp"
+ 	printf 'ok\n'
+ 	exit 0
+@@ -509,9 +596,8 @@ bad_path() {
+ }
+ 
+ is_bin() {
+-	dd if="$1" bs=8192 count=1 2&gt;/dev/null | od -An -tu1 | awk '
+-		{ for (i = 1; i &lt;= NF; i++) if ($i + 0 &lt; 9) bad = 1 }
+-		END { exit (bad ? 0 : 1) }'
++	dd if="$1" bs=8192 count=1 2&gt;/dev/null | od -An -tu1 |
++		grep -Eq '(^|[^0-9])[0-8]([^0-9]|$)'
+ }
+ 
+ cap_out() {
+@@ -536,6 +622,8 @@ show_call() {
+ 	done &lt; "$1"
+ }
+ 
++# Read a file, or a line range. Line numbers are added.
++# Range forms: 5, 1:10, 10:$, -5:$. $ is the last line.
+ run_read() {
+ 	a=$(tool_args)
+ 	file=$(printf '%s' "$a" | jq -r '.file // ""')
+@@ -551,8 +639,7 @@ run_read() {
+ 	elif is_bin "$root/$file"; then
+ 		printf 'Binary file detected. Use send_image for images.\n' &gt; "$resultf"
+ 	else
+-		jq -nr -L "$jqdir" --rawfile src "$root/$file" --arg range "$range" \
+-			'include "fs"; $src | read_range($range)' &gt; "$resultf"
++		fs_read "$root/$file" "$range" &gt; "$resultf"
+ 	fi
+ 	show_out T
+ }
+@@ -587,14 +674,8 @@ run_edit() {
+ 	elif is_bin "$root/$file"; then
+ 		printf 'Binary file detected. Use send_image for images.\n' &gt; "$resultf"
+ 	else
+-		jq -n -L "$jqdir" --rawfile src "$root/$file" --arg old "$old" --arg new "$new" --argjson multi "$multi" \
+-			'include "fs"; $src | edit($old; $new; $multi)' &gt; "$cache/edit.json"
+-		if [ "$(jq -r '.ok' "$cache/edit.json")" = true ]; then
+-			jq -r '.text' "$cache/edit.json" &gt; "$root/$file"
++		fs_edit "$root/$file" "$old" "$new" "$multi" &gt; "$resultf" &amp;&amp;
+ 			printf 'Patched %s\n' "$file" &gt; "$resultf"
+-		else
+-			jq -r '.err' "$cache/edit.json" &gt; "$resultf"
+-		fi
+ 	fi
+ 	show_out T
+ }
+@@ -1008,7 +1089,24 @@ do_request() {
+ 	stream=$(jq -r 'if .stream == true and .provider != "openai_responses" then "yes" else "no" end' "$cfgfile")
+ 	rm -f "$cache/stop"
+ 	if [ -n "${TAI_FAKE_RESPONSE:-}" ]; then
+-		cp "$TAI_FAKE_RESPONSE" "$resp"
++		if [ -d "$TAI_FAKE_RESPONSE" ]; then
++			count_file="$TAI_FAKE_RESPONSE/count"
++			if [ -f "$count_file" ]; then
++				count=$(cat "$count_file")
++			else
++				count=0
++			fi
++			count=$((count + 1))
++			echo $count &gt; "$count_file"
++			resp_file="$TAI_FAKE_RESPONSE/resp_$(printf %03d $count).json"
++			if [ ! -f "$resp_file" ]; then
++				resp_file="$TAI_FAKE_RESPONSE/resp_999.json"
++				[ ! -f "$resp_file" ] &amp;&amp; resp_file="$TAI_FAKE_RESPONSE/resp_$(printf %03d $((count-1))).json"
++			fi
++			cp "$resp_file" "$resp"
++		else
++			cp "$TAI_FAKE_RESPONSE" "$resp"
++		fi
+ 		jq_op resp
+ 		return
+ 	fi
+diff --git a/test/e2e_real.sh b/test/e2e_real.sh
+new file mode 100755
+index 0000000..49aba03
+--- /dev/null
++++ b/test/e2e_real.sh
+@@ -0,0 +1,200 @@
++#!/bin/sh
++# End-to-end test: runs real tai with sequential TAI_FAKE_RESPONSE directory
++# Tests a real file change task: refactor a function
++
++set -eu
++cd "$(dirname "$0")/.."
++ROOT=$(pwd)
++
++# Test: Real refactor task with file changes
++run_test() {
++    echo "Test: Real refactor task - add logging to function"
++    tmp=$(mktemp -d)
++    trap 'rm -rf "$tmp"' EXIT
++    
++    share=$tmp/share
++    mkdir -p "$share/tai"
++    ln -s "$ROOT/jq" "$share/tai/jq"
++    ln -s "$ROOT/prompts" "$share/tai/prompts"
++    
++    proj=$tmp/proj
++    mkdir -p "$proj"
++    echo '{"provider":"ollama","model":"test","auto_approve":true}' &gt; "$proj/.tai"
++    cd "$proj"
++    
++    # Initialize git repo
++    git init -q
++    git config user.email "test@test.com"
++    git config user.name "Test"
++    
++    # Create a simple source file to refactor
++    cat &gt; "$proj/main.py" &lt;&lt;'PYEOF'
++def calculate_total(items):
++    total = 0
++    for item in items:
++        total += item.price * item.quantity
++    return total
++
++class Item:
++    def __init__(self, price, quantity):
++        self.price = price
++        self.quantity = quantity
++PYEOF
++    
++    git add main.py
++    git commit -m "initial" -q
++    
++    cache=$(mktemp -d)
++    
++    # Create response directory with sequential responses
++    resp_dir=$tmp/responses
++    mkdir -p "$resp_dir"
++    
++    # Response 1: Orchestrator creates a coder task
++    cat &gt; "$resp_dir/resp_001.json" &lt;&lt;'JSON'
++{
++  "choices": [{
++    "message": {
++      "role": "assistant",
++      "content": "",
++      "tool_calls": [{
++        "id": "call_1",
++        "type": "function",
++        "function": {
++          "name": "create_task",
++          "arguments": "{\"title\":\"Add logging to calculate_total\",\"goal\":\"Add logging at the start and end of calculate_total function\",\"agent\":\"coder\",\"tools\":[\"read\",\"edit\"]}"
++        }
++      }]
++    }
++  }]
++}
++JSON
++    
++    # Response 2: Coder reads the file
++    cat &gt; "$resp_dir/resp_002.json" &lt;&lt;'JSON'
++{
++  "choices": [{
++    "message": {
++      "role": "assistant",
++      "content": "",
++      "tool_calls": [{
++        "id": "call_2",
++        "type": "function",
++        "function": {
++          "name": "read",
++          "arguments": "{\"file\":\"main.py\"}"
++        }
++      }]
++    }
++  }]
++}
++JSON
++    
++    # Response 3: Coder edits the file
++    cat &gt; "$resp_dir/resp_003.json" &lt;&lt;'JSON'
++{
++  "choices": [{
++    "message": {
++      "role": "assistant",
++      "content": "",
++      "tool_calls": [{
++        "id": "call_3",
++        "type": "function",
++        "function": {
++          "name": "edit",
++          "arguments": "{\"file\":\"main.py\",\"old_text\":\"def calculate_total(items):\\n    total = 0\\n    for item in items:\\n        total += item.price * item.quantity\\n    return total\",\"new_text\":\"def calculate_total(items):\\n    import logging\\n    logging.info(\\\"Starting calculate_total\\\")\\n    total = 0\\n    for item in items:\\n        total += item.price * item.quantity\\n    logging.info(f\\\"Finished calculate_total: {total}\\\")\\n    return total\"}"
++        }
++      }]
++    }
++  }]
++}
++JSON
++    
++    # Response 4: Coder finishes
++    cat &gt; "$resp_dir/resp_004.json" &lt;&lt;'JSON'
++{
++  "choices": [{
++    "message": {
++      "role": "assistant",
++      "content": "",
++      "tool_calls": [{
++        "id": "call_4",
++        "type": "function",
++        "function": {
++          "name": "finish",
++          "arguments": "{\"result\":\"Added logging to calculate_total function\"}"
++        }
++      }]
++    }
++  }]
++}
++JSON
++    
++    # Response 5: Revisor passes
++    cat &gt; "$resp_dir/resp_005.json" &lt;&lt;'JSON'
++{
++  "choices": [{
++    "message": {
++      "role": "assistant",
++      "content": "",
++      "tool_calls": [{
++        "id": "call_5",
++        "type": "function",
++        "function": {
++          "name": "review",
++          "arguments": "{\"status\":\"pass\",\"result\":\"Logging added successfully\"}"
++        }
++      }]
++    }
++  }]
++}
++JSON
++    
++    # Response 6: Orchestrator answers
++    cat &gt; "$resp_dir/resp_006.json" &lt;&lt;'JSON'
++{
++  "choices": [{
++    "message": {
++      "role": "assistant",
++      "content": "Added logging to calculate_total function",
++      "tool_calls": null
++    }
++  }]
++}
++JSON
++    
++    # Fallback response (repeats last)
++    cp "$resp_dir/resp_006.json" "$resp_dir/resp_999.json"
++    
++    # Run tai with the response directory
++    cat &gt; "$tmp/test.exp" &lt;&lt;EXPECT_SCRIPT
++set timeout 30
++spawn -noecho /usr/bin/env XDG_DATA_HOME=$share XDG_CACHE_HOME=$cache TAI_FAKE_RESPONSE=$resp_dir $ROOT/tai
++expect {
++    "&gt;" { puts "got prompt" }
++    timeout { puts "timeout waiting for prompt"; exit 1 }
++}
++send "add logging to calculate_total function\\r"
++expect {
++    "logging" { puts "got logging in output" }
++    timeout { puts "timeout waiting for logging"; exit 1 }
++}
++send "\021"
++expect eof
++EXPECT_SCRIPT
++    
++    expect "$tmp/test.exp" 2&gt;&amp;1 | grep -q "got logging in output"
++    
++    # Check git diff - verify the change was made
++    cd "$proj"
++    git diff HEAD main.py | grep -q "logging.info" || {
++        echo "FAIL: Expected logging.info in git diff"
++        git diff HEAD main.py
++        exit 1
++    }
++    
++    echo "Test PASSED"
++}
++
++run_test
++echo "All e2e tests passed!"
+diff --git a/test/fs.sh b/test/fs.sh
+new file mode 100644
+index 0000000..4faac7c
+--- /dev/null
++++ b/test/fs.sh
+@@ -0,0 +1,66 @@
++#!/bin/sh
++# fs_read and fs_edit, taken from ./tai.
++set -eu
++cd "$(dirname "$0")/.."
++tmp=$(mktemp -d)
++trap 'rm -rf "$tmp"' EXIT
++sed -n '/^fs_read()/,/^if /p' ./tai | sed '$d' &gt; "$tmp/fns.sh"
++sed -n '/^is_bin()/,/^}/p' ./tai &gt;&gt; "$tmp/fns.sh"
++# shellcheck disable=SC1091
++. "$tmp/fns.sh"
++f=$tmp/f
++
++fail() { printf 'FAIL %s\n' "$1" &gt;&amp;2; exit 1; }
++
++# reads name range want
++reads() {
++	got=$(fs_read "$f" "$2") || true
++	[ "$got" = "$(printf "$3")" ] || fail "read $1: $got"
++}
++# edits name before old new multi after
++edits() {
++	printf "$2" &gt; "$f"
++	fs_edit "$f" "$(printf "$3")" "$4" "$5" &gt; "$tmp/msg" || fail "edit $1: $(cat "$tmp/msg")"
++	printf "$6" | cmp -s - "$f" || fail "edit $1: $(cat "$f")"
++}
++
++printf 'a:x\nb\nc\n' &gt; "$f"
++reads all '' '1: a:x\n2: b\n3: c'
++reads one 2 '2: b'
++reads pair 2:3 '2: b\n3: c'
++reads past 2:99 '2: b\n3: c'
++reads open '2:$' '2: b\n3: c'
++reads tail '-2:$' '2: b\n3: c'
++reads last '$' '3: c'
++for r in 9 3:2 x 1:2:3 '-9:$' '$$'; do
++	reads "bad $r" "$r" "Error: Invalid range $r"
++done
++
++edits space 'alpha  beta\ngamma\n' 'alpha beta' delta false 'delta\ngamma\n'
++edits block 'a\n\tb  c\nd\n' 'a\nb c' 'x
++y' false 'x\ny\nd\n'
++edits multi 'one\none\n' one two true 'two\ntwo\n'
++edits overlap 'a\na\na\n' 'a\na' b true 'b\na\n'
++edits retry 'a\nx\na\nb\n' 'a\nb' z false 'a\nx\nz\n'
++edits blank 'a\n\nb\n' '\nb' z false 'a\nz\n'
++edits insert 'a\n' '' top false 'top\na\n'
++edits noeol 'a\nb' b z false 'a\nz\n'
++edits literal 'a.*[b]\\n&amp;/\n' 'a.*[b]\\n&amp;/' '\n &amp; $x /' false '\\n &amp; $x /\n'
++
++printf 'one\nx\none\n' &gt; "$f"
++if fs_edit "$f" one two false &gt; "$tmp/msg"; then fail "many matches allowed"; fi
++grep -q 'matches 2 places, at lines 1, 3\.' "$tmp/msg" || fail "many text: $(cat "$tmp/msg")"
++[ "$(cat "$f")" = "$(printf 'one\nx\none')" ] || fail "many changed the file"
++
++printf 'keep\nthis\n' &gt; "$f"
++chmod 755 "$f"
++if fs_edit "$f" "$(printf 'keep\nmissing')" x false &gt; "$tmp/msg"; then fail miss; fi
++grep -q 'Call read on this file.* 1/2 ' "$tmp/msg" || fail "miss text: $(cat "$tmp/msg")"
++[ "$(cat "$f")" = "$(printf 'keep\nthis')" ] || fail "miss changed the file"
++fs_edit "$f" keep kept false
++[ -x "$f" ] || fail "mode lost"
++
++is_bin "$f" &amp;&amp; fail "text seen as binary"
++printf 'a\000b' &gt; "$f"
++is_bin "$f" || fail "binary seen as text"
++printf 'ok\n'
+diff --git a/test/fs.test.jq b/test/fs.test.jq
+deleted file mode 100644
+index 27bfbf8..0000000
+--- a/test/fs.test.jq
++++ /dev/null
+@@ -1,9 +0,0 @@
+-include "fs";
+-
+-def expect($n):
+-  if . == false or . == null then error($n) else . end;
+-
+-("a\nb\nc\n" | read_range("2:3") == "2: b\n3: c") | expect("range")
+-| ("alpha  beta\ngamma\n" | edit("alpha beta"; "delta"; false) | .ok and (.text | startswith("delta"))) | expect("edit")
+-| ("keep\n" | edit("missing"; "x"; false) | (.ok | not) and (.err | contains("Call read on this file"))) | expect("miss")
+-| ("one\none\n" | edit("one"; "two"; true) | .text == "two\ntwo\n") | expect("multi")
+</pre>
