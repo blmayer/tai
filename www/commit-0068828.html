@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>tai 0068828</title>
+<meta name="color-scheme" content="light dark">
+<link rel=icon href=data:,>
+<style>pre{width:52ch;margin:2ch auto;white-space:pre-wrap}a{color:#ff00ff}</style>
+<pre>
+<a href=index.html>tai</a> / <b>commit</b>
+
+<a href=log.html>log</a> | <a href=tree.html>tree</a> | <a href=refs.html>refs</a>
+
+commit 0068828
+parent <a href=commit-04e0f50.html>04e0f50</a> 
+author Brian Mayer &lt;bleemayer@gmail.com&gt;
+date   2026-12-25T20:26:30-03:00
+
+    Make edit exact inside lines and permissive at line ends.
+
+    Whitespace inside a line must match; whitespace at its ends is
+    ignored. Line breaks at the end of old_text or new_text are ignored,
+    and an empty new_text deletes the lines. Keep CRLF endings, and
+    reject odd read ranges cleanly. Add many more tests.
+    
+    Co-Authored-By: Claude Opus 5.6 &lt;noreply@anthropic.com&gt;
+
+<a href=tree-0068828.html>tree</a>
+
+<b>diff</b>
+
+diff --git a/jq/tools.json b/jq/tools.json
+index 4f9812e..4fe9b47 100644
+--- a/jq/tools.json
++++ b/jq/tools.json
+@@ -7,7 +7,7 @@
+   "create_task": {"type":"function","function":{"name":"create_task","description":"Add one smaller task that helps answer the user. title is a few words for the plan. The goal is that task, never the whole user task. notes carry the previous report. The top passes agent orchestrator. A nested orchestrator passes manager. A manager passes coder. Fails if a step is already pending or running. A task cannot be changed after it is created.","parameters":{"type":"object","additionalProperties":false,"required":["goal","title"],"properties":{"title":{"type":"string","description":"A few words for the plan."},"goal":{"type":"string","description":"This task only. Never the whole user task."},"notes":{"type":"string","description":"The previous report and what this step must return. The child sees only this and its goal."},"agent":{"type":"string","enum":["coder","manager","orchestrator"],"description":"Top orchestrator passes orchestrator. A phase orchestrator passes manager. A manager passes coder."},"tools":{"type":"array","items":{"type":"string","enum":["read","shell","edit","write","plan","skill","mcp","send_image"]},"description":"Evidence, the problem, and the list of changes: read and shell. The change to one known file: read, shell, and edit. The check: read and shell."}}}}},
+   "plan": {"type":"function","function":{"name":"plan","description":"action=status shows this branch. action=write and action=update are refused. Create the next step with create_task.","parameters":{"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"type":"string","enum":["write","update","status"]},"index":{"type":"string"},"goal":{"type":"string"},"notes":{"type":"string"},"agent":{"type":"string","enum":["coder","orchestrator"]},"tools":{"type":"array","items":{"type":"string"}},"tasks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["goal"],"properties":{"goal":{"type":"string"},"notes":{"type":"string"},"agent":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}}}}}}}}},
+   "notes": {"type":"function","function":{"name":"notes","description":"Refused. Notes are set in create_task and are not changed later.","parameters":{"type":"object","additionalProperties":false,"required":["action","content"],"properties":{"action":{"type":"string","enum":["write","append"]},"content":{"type":"string"}}}}},
+-  "edit": {"type":"function","function":{"name":"edit","description":"Replace old_text with new_text. Empty old_text inserts at the start. Match is per line after whitespace is collapsed. old_text must occur once unless multi is true. Do not include line numbers from read.","parameters":{"type":"object","additionalProperties":false,"required":["file","old_text","new_text"],"properties":{"file":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"multi":{"type":"boolean","description":"Replace every match of old_text. Default false: more than one match is an error."}}}}},
++  "edit": {"type":"function","function":{"name":"edit","description":"Replace old_text with new_text. Empty old_text inserts at the start. Empty new_text deletes the lines. Put line breaks only between lines; any at the end are ignored. Match is per line. Whitespace at the start and end of a line is ignored; whitespace inside a line must match exactly. old_text must occur once unless multi is true. Do not include line numbers from read.","parameters":{"type":"object","additionalProperties":false,"required":["file","old_text","new_text"],"properties":{"file":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"multi":{"type":"boolean","description":"Replace every match of old_text. Default false: more than one match is an error."}}}}},
+   "write": {"type":"function","function":{"name":"write","description":"Create a new file. Fails if it exists. Change an existing file with edit.","parameters":{"type":"object","additionalProperties":false,"required":["file","content"],"properties":{"file":{"type":"string"},"content":{"type":"string"}}}}},
+   "send_image": {"type":"function","function":{"name":"send_image","description":"Send an image so you can see it.","parameters":{"type":"object","additionalProperties":false,"required":["file"],"properties":{"file":{"type":"string"},"prompt":{"type":"string"}}}}},
+   "skill": {"type":"function","function":{"name":"skill","description":"Agent Skills from SKILL.md. action: list, status, load, unload.","parameters":{"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"type":"string","enum":["list","status","load","unload"]},"id":{"type":"string"}}}}},
+diff --git a/tai b/tai
+index 0418175..4e1547d 100755
+--- a/tai
++++ b/tai
+@@ -49,17 +49,17 @@ find_share() {
+ # Print a file, or a line range, with line numbers.
+ fs_read() (
+ 	export LC_ALL=C
+-	n=$(grep -ac '' "$1")
++	n=$(grep -ac '' "$1") || :
+ 	bad="Error: Invalid range $2"
+ 	case $2 in *[!0-9:\$-]*) printf '%s\n' "$bad"; exit 1 ;; esac
+ 	if [ -z "$2" ]; then
+ 		[ "$n" -gt 0 ] || { printf '1: \n'; exit 0; }
+ 		a=1 b=$n
+-	elif printf '%s\n' "$2" | grep -Eq '^([0-9]+|[$]|-?[0-9]+:[$]|[0-9]+:[0-9]+)$'; then
++	elif printf '%s\n' "$2" | grep -Eq '^([0-9]{1,9}|[$]|-?[0-9]{1,9}:[$]|[0-9]{1,9}:[0-9]{1,9})$'; then
+ 		a=${2%%:*} b=${2##*:}
+ 		[ "$a" = '$' ] &amp;&amp; a=$n
+ 		[ "$b" = '$' ] &amp;&amp; b=$n
+-		case $a in -*) a=$((n - ${a#-} + 1)) ;; esac
++		case $a in -*) a=$(expr "$n" - "${a#-}" + 1) ;; esac
+ 		[ "$2" = 0 ] &amp;&amp; a=1 b=1
+ 	else
+ 		printf '%s\n' "$bad"
+@@ -73,24 +73,35 @@ fs_read() (
+ 	grep -an '' "$1" | sed -n "${a},${b}s/:/: /p"
+ )
+ 
+-# Collapse whitespace, so lines compare by their words.
++# Drop whitespace at both ends of each line. Whitespace inside is kept.
+ fs_norm() {
+-	sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' "$1"
++	sed 's/^[[:space:]]*//; s/[[:space:]]*$//' "$1"
+ }
+ 
+ # fs_edit file old new multi. Replaces old, which must match once, or each
+-# match if multi is true. Lines match after whitespace is collapsed. An empty old
+-# inserts at the start. On failure prints the error, returns 1, and leaves
++# match if multi is true. Whitespace at the ends of lines is ignored. An empty old
++# inserts at the start, and an empty new removes the lines. Line breaks only
++# separate lines: any at the end of old or new are ignored. On failure prints the error, returns 1, and leaves
+ # the file as it was.
+ fs_edit() (
+ 	export LC_ALL=C
+ 	d=$(mktemp -d) || { printf 'Error: cannot make a temp directory.\n'; exit 1; }
+ 	trap 'rm -rf "$d"' EXIT
+-	printf '%s\n' "$3" &gt; "$d/new"
++	nl='
++'
++	old=$2 new=$3
++	while [ "$old" != "${old%"$nl"}" ]; do old=${old%"$nl"}; done
++	while [ "$new" != "${new%"$nl"}" ]; do new=${new%"$nl"}; done
++	if [ -n "$new" ]; then printf '%s\n' "$new"; fi &gt; "$d/new"
++	# Keep Windows line endings.
++	cr=$(printf '\r')
++	if sed -n 1p "$1" | grep -aq "$cr\$"; then
++		sed "s/$cr*\$/$cr/" "$d/new" &gt; "$d/crlf" &amp;&amp; mv "$d/crlf" "$d/new"
++	fi
+ 	if [ -z "$2" ]; then
+ 		cat "$d/new" "$1" &gt; "$d/out"
+ 	else
+-		printf '%s\n' "$2" &gt; "$d/old"
++		printf '%s\n' "$old" &gt; "$d/old"
+ 		fs_norm "$d/old" &gt; "$d/nold"
+ 		fs_norm "$1" &gt; "$d/nfile"
+ 		# A last line without a newline must still compare equal.
+@@ -144,7 +155,7 @@ prompts=$share/prompts
+ 
+ if [ "${1-}" = "--self-check" ]; then
+ 	tmp=$(mktemp -d)
+-	printf 'alpha  beta\ngamma\n' &gt; "$tmp/f"
++	printf '  alpha beta\ngamma\n' &gt; "$tmp/f"
+ 	fs_edit "$tmp/f" "alpha beta" "delta" false || die "self-check: edit failed"
+ 	[ "$(fs_read "$tmp/f" "")" = "$(printf '1: delta\n2: gamma')" ] || die "self-check: bad read"
+ 	rm -rf "$tmp"
+@@ -660,8 +671,11 @@ run_shell_now() {
+ run_edit() {
+ 	a=$(tool_args)
+ 	file=$(printf '%s' "$a" | jq -r '.file // ""')
+-	old=$(printf '%s' "$a" | jq -r '.old_text // ""')
+-	new=$(printf '%s' "$a" | jq -r '.new_text // ""')
++	# The dot keeps line breaks at the end, so an old_text of only line breaks
++	# is a blank line and not an empty old_text.
++	old=$(printf '%s' "$a" | jq -r '(.old_text // "") + "."')
++	new=$(printf '%s' "$a" | jq -r '(.new_text // "") + "."')
++	old=${old%.} new=${new%.}
+ 	multi=$(printf '%s' "$a" | jq -c '.multi // false')
+ 	{
+ 		printf 'edit: %s\n' "$file"
+diff --git a/test/fs.sh b/test/fs.sh
+index 4faac7c..2b5e9ec 100644
+--- a/test/fs.sh
++++ b/test/fs.sh
+@@ -8,20 +8,28 @@ sed -n '/^fs_read()/,/^if /p' ./tai | sed '$d' &gt; "$tmp/fns.sh"
+ sed -n '/^is_bin()/,/^}/p' ./tai &gt;&gt; "$tmp/fns.sh"
+ # shellcheck disable=SC1091
+ . "$tmp/fns.sh"
+-f=$tmp/f
++f="$tmp/a file"
+ 
+ fail() { printf 'FAIL %s\n' "$1" &gt;&amp;2; exit 1; }
+ 
+ # reads name range want
+ reads() {
+-	got=$(fs_read "$f" "$2") || true
++	got=$(fs_read "$f" "$2" 2&gt;&amp;1) || true
+ 	[ "$got" = "$(printf "$3")" ] || fail "read $1: $got"
+ }
+ # edits name before old new multi after
+ edits() {
+-	printf "$2" &gt; "$f"
+-	fs_edit "$f" "$(printf "$3")" "$4" "$5" &gt; "$tmp/msg" || fail "edit $1: $(cat "$tmp/msg")"
+-	printf "$6" | cmp -s - "$f" || fail "edit $1: $(cat "$f")"
++	printf '%b' "$2" &gt; "$f"
++	old=$(printf '%b.' "$3")
++	fs_edit "$f" "${old%.}" "$4" "$5" &gt; "$tmp/msg" 2&gt;&amp;1 || fail "edit $1: $(cat "$tmp/msg")"
++	printf '%b' "$6" | cmp -s - "$f" || fail "edit $1: $(cat "$f")"
++}
++# refuses name before old message. The file must not change.
++refuses() {
++	printf '%b' "$2" &gt; "$f"
++	if fs_edit "$f" "$(printf '%b' "$3")" NEW false &gt; "$tmp/msg" 2&gt;&amp;1; then fail "allowed $1"; fi
++	grep -qF -e "$4" "$tmp/msg" || fail "refuse $1: $(cat "$tmp/msg")"
++	printf '%b' "$2" | cmp -s - "$f" || fail "refuse $1 changed the file"
+ }
+ 
+ printf 'a:x\nb\nc\n' &gt; "$f"
+@@ -32,12 +40,88 @@ reads past 2:99 '2: b\n3: c'
+ reads open '2:$' '2: b\n3: c'
+ reads tail '-2:$' '2: b\n3: c'
+ reads last '$' '3: c'
+-for r in 9 3:2 x 1:2:3 '-9:$' '$$'; do
++reads zero 0 '1: a:x'
++reads zeros 02 '2: b'
++reads tailone '-1:$' '3: c'
++reads tailall '-3:$' '1: a:x\n2: b\n3: c'
++reads octal '-02:$' '2: b\n3: c'
++for r in 9 3:2 x 1:2:3 '-9:$' '-08:$' '$$' '$:$' 2: :2 -2 ' 2' 99999999999999999999 1:99999999999999999999; do
+ 	reads "bad $r" "$r" "Error: Invalid range $r"
+ done
+ 
+-edits space 'alpha  beta\ngamma\n' 'alpha beta' delta false 'delta\ngamma\n'
+-edits block 'a\n\tb  c\nd\n' 'a\nb c' 'x
++printf '  a\n\tb \n\nend' &gt; "$f"
++reads indent '' '1:   a\n2: \tb \n3: \n4: end'
++reads noeol '$' '4: end'
++: &gt; "$f"
++reads empty '' '1: '
++reads 'empty 1' 1 'Error: Invalid range 1'
++
++# Whitespace at the ends of a line is ignored.
++edits 'indent in file' '    a b\n' 'a b' z false 'z\n'
++edits 'indent in old' 'a b\n' '    a b' z false 'z\n'
++edits 'tab for spaces' '\ta b\n' '    a b' '  z' false '  z\n'
++edits 'trailing in file' 'a b \t\n' 'a b' z false 'z\n'
++edits 'trailing in old' 'a b\n' 'a b  ' z false 'z\n'
++edits 'spaces on blank' 'a\n   \nb\n' 'a\n\nb' z false 'z\n'
++edits 'only spaces' 'a\n \nb\n' '  ' z false 'a\nz\nb\n'
++refuses 'indent only differs' 'if\n    a\nelse\n        a\n' '    a' 'at lines 2, 4.'
++
++# Whitespace inside a line must match.
++missing='old_text was not found'
++refuses 'two in file' 'a  b\n' 'a b' "$missing"
++refuses 'two in old' 'a b\n' 'a  b' "$missing"
++refuses 'tab inside' 'a\tb\n' 'a b' "$missing"
++refuses 'space in old' 'ab\n' 'a b' "$missing"
++refuses 'space in file' 'a b\n' ab "$missing"
++refuses 'inside a block' 'x\na  b\n' 'x\na b' "$missing"
++edits 'same inside' 'a  b\n' 'a  b' z false 'z\n'
++edits 'picks by inside' 'a b\na  b\na\tb\n' 'a  b' z false 'a b\nz\na\tb\n'
++edits 'new kept' 'a\n' a '  x  y	z ' false '  x  y	z \n'
++
++# Corner cases.
++refuses 'part of a line' 'abc\n' b "$missing"
++refuses 'old too long' 'a\n' 'a\nb' "$missing"
++refuses 'empty file' '' a "$missing"
++refuses 'two blanks' '\n\n' ' ' 'matches 2 places'
++edits 'fill empty' '' '' z false 'z\n'
++edits 'whole file' 'a\nb\n' 'a\nb' z false 'z\n'
++edits 'last line' 'a\nb\n' b z false 'a\nz\n'
++edits 'empty new' 'a\nb\nc\n' b '' false 'a\nc\n'
++edits 'delete line' 'a\nb\nc\n' 'b\n' '' false 'a\nc\n'
++edits 'delete first' 'a\nb\n' 'a\n' '' false 'b\n'
++edits 'delete last' 'a\nb\n' 'b\n' '' false 'a\n'
++edits 'delete block' 'a\n  b\nc\nd\n' 'b\nc\n' '' false 'a\nd\n'
++edits 'many breaks in old' 'a\n\nb\n' 'a\n\n\n' z false 'z\n\nb\n'
++edits 'delete blank' 'a\n\nb\n' '\n' '' false 'a\nb\n'
++edits 'delete all' 'x\na\nx\n' 'x\n' '' true 'a\n'
++edits 'delete crlf' 'a\r\nb\r\nc\r\n' 'b\n' '' false 'a\r\nc\r\n'
++edits 'break in both' 'a\nb\nc\n' 'b\n' 'z
++' false 'a\nz\nc\n'
++edits 'break in old' 'a\nb\nc\n' 'b\n' z false 'a\nz\nc\n'
++edits 'break in new' 'a\nb\nc\n' b 'z
++' false 'a\nz\nc\n'
++edits 'only breaks in new' 'a\nb\nc\n' b '
++
++' false 'a\nc\n'
++edits 'leave a blank' 'a\nb\nc\n' 'a\nb\nc' 'a
++
++c' false 'a\n\nc\n'
++edits 'blank before' 'a\nb\n' b '
++b' false 'a\n\nb\n'
++edits 'nothing to insert' 'a\n' '' '' false 'a\n'
++edits 'insert with break' 'a\n' '' 'z
++' false 'z\na\n'
++edits 'new has old' 'a\n' a 'a
++a' true 'a\na\n'
++edits 'side by side' 'a\na\nb\na\n' a z true 'z\nz\nb\nz\n'
++edits 'dashes' '-e\n-v\n' '-e' '-n' false '-n\n-v\n'
++edits 'colons' '1:a\n1:b\n' '1:b' '2:c' false '1:a\n2:c\n'
++edits 'utf8' 'é ü\nx\n' 'é ü' 'ñ' false 'ñ\nx\n'
++edits 'bad utf8' '\0377\nb\n' b z false '\0377\nz\n'
++edits 'crlf' 'a\r\nb\r\nc\r\n' b 'x
++y' false 'a\r\nx\r\ny\r\nc\r\n'
++edits 'crlf insert' 'a\r\n' '' z false 'z\r\na\r\n'
++edits block 'a\n\tb c\nd\n' 'a\nb c' 'x
+ y' false 'x\ny\nd\n'
+ edits multi 'one\none\n' one two true 'two\ntwo\n'
+ edits overlap 'a\na\na\n' 'a\na' b true 'b\na\n'
+@@ -63,4 +147,34 @@ fs_edit "$f" keep kept false
+ is_bin "$f" &amp;&amp; fail "text seen as binary"
+ printf 'a\000b' &gt; "$f"
+ is_bin "$f" || fail "binary seen as text"
++
++# The edit tool, from the JSON arguments to the file.
++sed -n '/^tool_args()/,/^}/p;/^bad_path()/,/^}/p;/^run_edit()/,/^}/p' ./tai &gt; "$tmp/tool.sh"
++# shellcheck disable=SC1091
++. "$tmp/tool.sh"
++show_call() { :; }
++show_out() { :; }
++root=$tmp cache=$tmp state=$tmp/state.json resultf=$tmp/result
++# tool name old new after, with old and new as JSON strings
++tool() {
++	printf 'a\nb\nc\n' &gt; "$f"
++	printf '{"file":"a file","old_text":%s,"new_text":%s}' "$2" "$3" |
++		jq -Rs '{io: {tool: {function: {arguments: .}}}}' &gt; "$state"
++	run_edit
++	printf '%b' "$4" | cmp -s - "$f" || fail "tool $1: $(cat "$f" "$resultf")"
++}
++for o in '"b"' '"b\n"' '"b\n\n"'; do
++	for n in '"z"' '"z\n"' '"z\n\n"'; do
++		tool "$o to $n" "$o" "$n" 'a\nz\nc\n'
++	done
++	for n in '""' '"\n"'; do
++		tool "$o to $n" "$o" "$n" 'a\nc\n'
++	done
++done
++tool 'two lines' '"a\nb\n"' '"x\ny"' 'x\ny\nc\n'
++printf 'a\nb\nc\n' &gt; "$f"
++printf '%s' '{"file":"a file","old_text":"\n","new_text":"z"}' |
++	jq -Rs '{io: {tool: {function: {arguments: .}}}}' &gt; "$state"
++run_edit
++grep -q 'was not found' "$resultf" || fail "only breaks in old: $(cat "$resultf")"
+ printf 'ok\n'
+</pre>
