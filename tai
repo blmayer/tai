@@ -49,17 +49,17 @@ find_share() {
 # Print a file, or a line range, with line numbers.
 fs_read() (
 	export LC_ALL=C
-	n=$(grep -ac '' "$1")
+	n=$(grep -ac '' "$1") || :
 	bad="Error: Invalid range $2"
 	case $2 in *[!0-9:\$-]*) printf '%s\n' "$bad"; exit 1 ;; esac
 	if [ -z "$2" ]; then
 		[ "$n" -gt 0 ] || { printf '1: \n'; exit 0; }
 		a=1 b=$n
-	elif printf '%s\n' "$2" | grep -Eq '^([0-9]+|[$]|-?[0-9]+:[$]|[0-9]+:[0-9]+)$'; then
+	elif printf '%s\n' "$2" | grep -Eq '^([0-9]{1,9}|[$]|-?[0-9]{1,9}:[$]|[0-9]{1,9}:[0-9]{1,9})$'; then
 		a=${2%%:*} b=${2##*:}
 		[ "$a" = '$' ] && a=$n
 		[ "$b" = '$' ] && b=$n
-		case $a in -*) a=$((n - ${a#-} + 1)) ;; esac
+		case $a in -*) a=$(expr "$n" - "${a#-}" + 1) ;; esac
 		[ "$2" = 0 ] && a=1 b=1
 	else
 		printf '%s\n' "$bad"
@@ -73,24 +73,35 @@ fs_read() (
 	grep -an '' "$1" | sed -n "${a},${b}s/:/: /p"
 )
 
-# Collapse whitespace, so lines compare by their words.
+# Drop whitespace at both ends of each line. Whitespace inside is kept.
 fs_norm() {
-	sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' "$1"
+	sed 's/^[[:space:]]*//; s/[[:space:]]*$//' "$1"
 }
 
 # fs_edit file old new multi. Replaces old, which must match once, or each
-# match if multi is true. Lines match after whitespace is collapsed. An empty old
-# inserts at the start. On failure prints the error, returns 1, and leaves
+# match if multi is true. Whitespace at the ends of lines is ignored. An empty old
+# inserts at the start, and an empty new removes the lines. Line breaks only
+# separate lines: any at the end of old or new are ignored. On failure prints the error, returns 1, and leaves
 # the file as it was.
 fs_edit() (
 	export LC_ALL=C
 	d=$(mktemp -d) || { printf 'Error: cannot make a temp directory.\n'; exit 1; }
 	trap 'rm -rf "$d"' EXIT
-	printf '%s\n' "$3" > "$d/new"
+	nl='
+'
+	old=$2 new=$3
+	while [ "$old" != "${old%"$nl"}" ]; do old=${old%"$nl"}; done
+	while [ "$new" != "${new%"$nl"}" ]; do new=${new%"$nl"}; done
+	if [ -n "$new" ]; then printf '%s\n' "$new"; fi > "$d/new"
+	# Keep Windows line endings.
+	cr=$(printf '\r')
+	if sed -n 1p "$1" | grep -aq "$cr\$"; then
+		sed "s/$cr*\$/$cr/" "$d/new" > "$d/crlf" && mv "$d/crlf" "$d/new"
+	fi
 	if [ -z "$2" ]; then
 		cat "$d/new" "$1" > "$d/out"
 	else
-		printf '%s\n' "$2" > "$d/old"
+		printf '%s\n' "$old" > "$d/old"
 		fs_norm "$d/old" > "$d/nold"
 		fs_norm "$1" > "$d/nfile"
 		# A last line without a newline must still compare equal.
@@ -144,7 +155,7 @@ prompts=$share/prompts
 
 if [ "${1-}" = "--self-check" ]; then
 	tmp=$(mktemp -d)
-	printf 'alpha  beta\ngamma\n' > "$tmp/f"
+	printf '  alpha beta\ngamma\n' > "$tmp/f"
 	fs_edit "$tmp/f" "alpha beta" "delta" false || die "self-check: edit failed"
 	[ "$(fs_read "$tmp/f" "")" = "$(printf '1: delta\n2: gamma')" ] || die "self-check: bad read"
 	rm -rf "$tmp"
@@ -660,8 +671,11 @@ run_shell_now() {
 run_edit() {
 	a=$(tool_args)
 	file=$(printf '%s' "$a" | jq -r '.file // ""')
-	old=$(printf '%s' "$a" | jq -r '.old_text // ""')
-	new=$(printf '%s' "$a" | jq -r '.new_text // ""')
+	# The dot keeps line breaks at the end, so an old_text of only line breaks
+	# is a blank line and not an empty old_text.
+	old=$(printf '%s' "$a" | jq -r '(.old_text // "") + "."')
+	new=$(printf '%s' "$a" | jq -r '(.new_text // "") + "."')
+	old=${old%.} new=${new%.}
 	multi=$(printf '%s' "$a" | jq -c '.multi // false')
 	{
 		printf 'edit: %s\n' "$file"
